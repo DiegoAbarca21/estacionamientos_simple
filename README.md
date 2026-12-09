@@ -1,58 +1,88 @@
-# Gestión de Estacionamientos Particulares — Entrega 2 (versión simple)
+# Gestión de Estacionamientos Particulares — Entrega final
 
-Prototipo en Python del sistema de la Entrega 1 (HEI ICIF, Universidad San Sebastián).
-Usa **solo la biblioteca estándar** de Python (`csv`, `datetime`, `os`, `re`): no hay que instalar nada.
+Sistema web del Hito Evaluativo Integrativo ICIF (Universidad San Sebastián).
+Incluye las seis funcionalidades consolidadas, las correcciones de la segunda entrega
+(interfaz HTML con usuario y contraseña, y pago instantáneo) y la extensión
+**opción A: dashboard dinámico**.
+
+## Requisitos
+
+- Python 3.8 o superior. **No hay que instalar nada**: solo se usa la biblioteca estándar
+  (`http.server`, `csv`, `datetime`, `hashlib`, `secrets`, `os`, `re`, `random`, `heapq`).
+- Un navegador web (Chrome, Edge o Firefox).
 
 ## Cómo ejecutar
 
 ```
-python main.py
+python generar_historial_ficticio.py     (opcional: crea un historial de prueba de 3 semanas)
+python main.py                           (inicia el sistema)
 ```
 
-Requiere Python 3.8 o superior. La primera vez, el sistema lee el dataset y deja a cada propietario
-ofreciendo su estacionamiento en los tramos en que el dataset muestra que siempre está fuera
-(próximas 4 semanas, contadas desde esa primera ejecución; si la demo es más adelante, empiecen de cero
-el día anterior). Desde ahí, todo lo que se haga queda guardado en los CSV de `datos/`.
+`main.py` abre el navegador en **http://localhost:8000**. Para detenerlo: `Ctrl+C` en la consola.
 
-**Para empezar de cero:** borrar `liberaciones.csv`, `bloqueos.csv`, `reservas.csv` e `historial.csv`
-de la carpeta `datos/` (no borrar el dataset ni `clientes.csv`; si quieren, dejen el crédito en 0).
+La carpeta entregada ya trae un historial ficticio generado. Conviene volver a ejecutar
+`generar_historial_ficticio.py` el día anterior a la presentación, para que las fechas
+queden alrededor de ese día.
+
+## Cuentas de prueba
+
+| Rol | Usuario | Contraseña |
+|---|---|---|
+| Administrador | `admin` | `admin123` |
+| Propietario | `P01` a `P50` (P07 es dueño de E07) | `prop123` |
+| Cliente | `C01` a `C30` (C11 a C30 son clientes ficticios) | `cli123` |
+
+Las contraseñas se guardan cifradas con PBKDF2-SHA256 y sal aleatoria (`datos/usuarios.csv`).
+Si se borra `usuarios.csv`, se vuelve a crear al iniciar.
 
 ## Archivos
 
 | Archivo | Contenido |
 |---|---|
-| `main.py` | Menú de consola por rol (solo pide datos y muestra resultados) |
-| `sistema.py` | Clase `Sistema`: reglas de negocio y las seis funcionalidades |
-| `modelos.py` | Clases `Estacionamiento` y `Reserva`, y funciones de fechas |
+| `main.py` | Inicia el servidor web y crea las cuentas de prueba |
+| `web.py` | Rutas y páginas de cada rol (portada, inicio de sesión, propietario, cliente, administrador) |
+| `dashboard.py` | Cálculo de los KPI, gráficos SVG y filtros del dashboard |
+| `paginas.py` | Estilo y piezas HTML compartidas |
+| `sistema.py` | Clase `Sistema`: reglas de negocio, pagos y las seis funcionalidades |
+| `modelos.py` | Clases `Estacionamiento` y `Reserva`; funciones de fechas |
 | `datos.py` | Lectura y escritura de los CSV y del dataset |
-| `datos/dataset_estacionamientos.csv` | Dataset de la Entrega 1 (convertido de Excel a CSV) |
-| `datos/clientes.csv` | Clientes de prueba (C01 a C10) |
+| `usuarios.py` | Cuentas y verificación de contraseñas |
+| `generar_historial_ficticio.py` | Historial de prueba marcado como FICTICIO |
+| `datos/dataset_estacionamientos.csv` | Dataset original de la Entrega 1 (720 registros, 50 estacionamientos) |
+| `datos/clientes.csv` | Clientes y su crédito a favor |
 | `datos/liberaciones.csv`, `bloqueos.csv` | Disponibilidad declarada por los propietarios |
-| `datos/reservas.csv` | Estado actual de cada reserva |
-| `datos/historial.csv` | Todos los eventos con fecha y hora (para el dashboard de la Entrega 3) |
+| `datos/reservas.csv` | Estado de cada reserva y sus montos (pagado, devuelto, cobrado, reparto 80/20) |
+| `datos/historial.csv` | Todos los eventos con fecha, hora, identificadores y origen (REAL o FICTICIO) |
 
-El estacionamiento `E07` pertenece al propietario `P07`.
+## Reglas de pago (corrección de la segunda entrega)
 
-## Las seis funcionalidades
+| Situación | Resultado |
+|---|---|
+| Al reservar | Se paga el total en ese momento (primero se usa el crédito a favor) |
+| Cancelación con 2 h o más de anticipación | Se devuelve todo |
+| Cancelación con menos de 2 h | Se retiene el 50 % |
+| Reserva no usada (no llegó) | No hay devolución |
+| Liberación anticipada (se fue antes) | No hay devolución; el resto del período vuelve a ofrecerse |
+| Propietario recupera su espacio y no hay alternativa | Devolución total + crédito del 50 % |
 
-| Rol | Obligatoria | Propia |
-|---|---|---|
-| Propietario | Liberar / bloquear | Horario semanal recurrente (con sugerencia según el dataset) |
-| Cliente | Reservar / cancelar / liberar anticipadamente | Reserva recurrente (todo o nada, 10 % de descuento) |
-| Administrador | Asignar / reasignar | Gestionar contingencias (reasignar o compensar con crédito) |
+## Guion de demostración (≈ 6 minutos de sistema + dashboard)
 
-## Guion para la demostración
+1. Portada → **Administrador** → *Abrir dashboard*: anotar ingresos, tasa de cancelación y reservas reales (0).
+2. En otra pestaña: **Cliente C04** → reservar mañana 10:00–13:00 → elegir la primera opción → *Reservar y pagar*.
+3. Volver al dashboard (se actualiza solo): ingresos +$3.000 y 1 reserva real.
+4. **Administrador** → *Asignar*.
+5. **Propietario** del estacionamiento reservado (ej. P05) → *Bloquear* mañana 10:00–13:00 → el sistema pide confirmación → confirmar: la reserva queda AFECTADA.
+6. **Administrador** → *Compensar* → rechazado (hay alternativa). *Aplicar regla* → reasignada.
+7. **Cliente C04** → *Cancelar* (más de 2 h antes): se devuelve todo. Dashboard: la tasa de cancelación sube.
+8. Mostrar las funciones propias: horario recurrente (propietario, `sáb` y `dom` 10:00–18:00) y reserva recurrente (cliente C10, L-V de la próxima semana).
+9. Dashboard: filtrar por *Solo reales* y por estacionamiento; explicar los KPI.
+10. Detener (`Ctrl+C`) y volver a iniciar: los datos siguen ahí.
 
-El sistema usa la **hora real**. Los pasos 6 y 7 necesitan un horario con oferta, así que conviene
-presentar un día hábil entre 08:30 y 17:00 (que es cuando, según el dataset, los propietarios están fuera).
+Para empezar desde cero, sin historial: borrar los CSV de `datos/` excepto el dataset y ejecutar `python main.py`.
 
-1. **Reservar.** `2 → C04 → 2`: mañana de 10:00 a 13:00, elegir la opción 1. Queda PENDIENTE. Anotar el estacionamiento (ej. E01).
-2. **Regla del vehículo.** Con C04, reservar mañana de 11:00 a 12:00 → rechazado: el vehículo ya tiene reserva.
-3. **Asignar.** `3 → 1 → T`: la reserva pasa a ASIGNADA.
-4. **Bloqueo con reserva vigente.** `1 →` el estacionamiento anotado `→ 3`: mañana de 10:00 a 13:00. El sistema avisa que hay una reserva; confirmar con `s`. La reserva queda AFECTADA (el propietario siempre tiene prioridad).
-5. **Contingencia.** `3 → 3 → b`: intentar compensar → rechazado porque hay alternativa. Luego `3 → 3 → a`: el sistema la reasigna al estacionamiento de menor riesgo.
-6. **Liberar anticipadamente.** `2 → C05 → 2`: hoy, desde el bloque actual (si son 10:20, de 10:00 a 12:00). Luego opción `4` con esa reserva: se cobra solo lo usado.
-7. **Cancelación tardía.** Con C05, reservar hoy en una hora más y cancelar (opción `3`): se cobra el 50 %. Una cancelada con 2 h o más de anticipación no cuesta nada.
-8. **Horario recurrente.** `1 → E04 → 4`: se muestran los tramos sugeridos. Ofrecer `sab,dom` de 10:00 a 18:00 por dos semanas.
-9. **Reserva recurrente.** `2 → C10 → 5`: L-V de 09:00 a 13:00 la próxima semana → 5 reservas con 10 % de descuento en el mismo estacionamiento.
-10. **Persistencia e historial.** Salir (`0`) y volver a ejecutar: todo sigue ahí. `3 → 5` muestra los últimos eventos y `datos/historial.csv` se abre en Excel.
+## Pruebas
+
+```
+python pruebas/verificar_reglas.py     (40 casos de reglas; usa una copia temporal de los datos)
+python pruebas/prueba_web.py           (31 casos por HTTP; requiere python main.py en otra consola)
+```

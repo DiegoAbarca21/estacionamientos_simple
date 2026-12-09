@@ -16,8 +16,8 @@ from modelos import (AFECTADA, ASIGNADA, BLOQUE, CANCELADA, COMPENSADA, DIAS, FI
 TARIFA_BLOQUE = 500             # $1.000 por hora = $500 por bloque de 30 min (Entrega 1)
 PORCENTAJE_PROPIETARIO = 0.80   # reparto 80 % propietario / 20 % operador (Entrega 1)
 UMBRAL_OFERTA = 0.80            # disponibilidad histórica mínima por bloque (Entrega 1)
-HORAS_CANCELACION_GRATIS = 2    # cancelar con 2 h o más de anticipación no cuesta nada
-RECARGO_CANCELACION = 0.50      # si se cancela tarde se cobra el 50 %
+HORAS_CANCELACION_GRATIS = 2    # cancelar con 2 h o más de anticipación: se devuelve todo
+RETENCION_CANCELACION = 0.50    # cancelar con menos de 2 h: se retiene el 50 %
 DESCUENTO_RECURRENTE = 0.10     # 10 % de descuento en series de 4 o más reservas
 PORCENTAJE_COMPENSACION = 0.50  # crédito al cliente si pierde su reserva sin alternativa
 MAX_HORAS_RESERVA = 12
@@ -26,7 +26,9 @@ SEMANAS_CARGA_INICIAL = 4       # semanas de horario que se generan desde el dat
 
 class Sistema:
 
-    def __init__(self):
+    def __init__(self, reloj=None, origen="REAL"):
+        self.reloj = reloj       # None = hora real; el generador de historial ficticio la fija
+        self.origen = origen     # "FICTICIO" mientras se genera el historial de prueba
         self.ids, self.perfil = datos.leer_dataset()
         self.estacionamientos = datos.cargar_estacionamientos(self.ids)
         self.reservas = datos.cargar_reservas()
@@ -38,6 +40,8 @@ class Sistema:
     # Apoyo general
     # =======================================================================
     def ahora(self):
+        if self.reloj is not None:
+            return self.reloj
         return datetime.now().replace(second=0, microsecond=0)
 
     def guardar(self):
@@ -58,7 +62,7 @@ class Sistema:
             "estacionamiento_anterior": anterior, "propietario": propietario,
             "cliente": reserva.cliente if reserva else cliente, "inicio": fecha_a_texto(inicio),
             "fin": fecha_a_texto(fin), "estado": reserva.estado if reserva else "",
-            "monto": monto, "detalle": detalle})
+            "monto": monto, "detalle": detalle, "origen": self.origen})
 
     def validar_periodo(self, inicio, fin, max_horas=None):
         if fin <= inicio:
@@ -148,22 +152,37 @@ class Sistema:
     def precio(self, inicio, fin, descuento=0.0):
         return round(len(bloques(inicio, fin)) * TARIFA_BLOQUE * (1 - descuento))
 
-    def cobrar(self, reserva, monto, nuevo_estado):
-        """Cierra la reserva cobrando `monto`: usa primero el crédito del cliente
-        y reparte 80/20. El crédito lo pone el operador, no el propietario."""
+    def repartir(self, reserva):
+        """Reparte lo cobrado: 80 % propietario y 20 % operador."""
+        reserva.pago_propietario = round(reserva.monto_cobrado * PORCENTAJE_PROPIETARIO)
+        reserva.comision_operador = reserva.monto_cobrado - reserva.pago_propietario
+
+    def pagar(self, reserva):
+        """Pago INSTANTÁNEO al reservar (corrección de la profesora).
+        Primero se usa el crédito a favor del cliente y el resto se paga en dinero.
+        El crédito lo financia el operador: no reduce el pago al propietario."""
         cliente = self.clientes[reserva.cliente]
-        credito = min(cliente["credito"], monto)
-        cliente["credito"] -= credito
-        reserva.monto_cobrado = monto
-        reserva.credito_usado = credito
-        reserva.pago_propietario = round(monto * PORCENTAJE_PROPIETARIO)
-        reserva.comision_operador = monto - reserva.pago_propietario
-        reserva.estado = nuevo_estado
+        reserva.credito_usado = min(cliente["credito"], reserva.monto)
+        cliente["credito"] -= reserva.credito_usado
+        reserva.pagado = reserva.monto - reserva.credito_usado
+        reserva.monto_cobrado = reserva.monto
+        self.repartir(reserva)
+        self.registrar("PAGO", reserva.cliente, reserva, monto=reserva.monto,
+                       detalle=f"dinero ${reserva.pagado}, crédito ${reserva.credito_usado}")
+
+    def devolver(self, reserva, cantidad):
+        """Devuelve `cantidad` al cliente: en dinero hasta lo que pagó en dinero,
+        y el resto (lo que pagó con crédito) vuelve como crédito."""
+        dinero = min(cantidad, reserva.pagado - reserva.reembolso)
+        reserva.reembolso += dinero
+        self.clientes[reserva.cliente]["credito"] += cantidad - dinero
+        reserva.monto_cobrado -= cantidad
+        self.repartir(reserva)
 
     # =======================================================================
     # Carga inicial desde el dataset
     # =======================================================================
-    def carga_inicial(self):
+    def carga_inicial(self, semanas=SEMANAS_CARGA_INICIAL):
         """Primera ejecución: cada propietario ofrece su estacionamiento en los
         tramos en que el dataset muestra que siempre está fuera, durante las
         próximas semanas (es el mismo horario que sugiere la opción del menú)."""
@@ -176,13 +195,13 @@ class Sistema:
                 desde, hasta = max(tramos, key=lambda t: t[1] - t[0])   # el tramo más largo
                 if hasta.time() <= desde.time():
                     continue                                           # (tramo que llega a medianoche)
-                for d in range(SEMANAS_CARGA_INICIAL * 7):
+                for d in range(semanas * 7):
                     dia = hoy + timedelta(days=d)
                     if dia.weekday() == dia_semana:
                         self.estacionamientos[est_id].liberar(datetime.combine(dia, desde.time()),
                                                               datetime.combine(dia, hasta.time()))
         self.registrar("CARGA_INICIAL", "sistema",
-                       detalle=f"horarios del dataset para {SEMANAS_CARGA_INICIAL} semanas")
+                       detalle=f"horarios del dataset para {semanas} semanas")
         self.guardar()
 
     # =======================================================================
@@ -299,8 +318,8 @@ class Sistema:
 
     def reservar(self, cliente, inicio, fin, patente="", est_elegido=""):
         """[Obligatoria] Crea una reserva PENDIENTE solo si hay un estacionamiento
-        disponible. El estacionamiento queda retenido para que nadie más lo tome
-        mientras el administrador confirma la asignación."""
+        disponible, y el cliente la paga en ese momento. El estacionamiento queda
+        retenido para que nadie más lo tome mientras el administrador asigna."""
         if cliente not in self.clientes:
             raise ValueError(f"No existe el cliente {cliente}.")
         patente = self.validar_patente(patente or self.clientes[cliente]["patente"])
@@ -316,33 +335,40 @@ class Sistema:
         r = Reserva(self.nuevo_id_reserva(), cliente, patente, est_elegido or opciones[0],
                     inicio, fin, self.precio(inicio, fin))
         r.creada = self.ahora()
+        r.origen = self.origen
         self.reservas.append(r)
         self.registrar("CREACION", cliente, r)
+        self.pagar(r)
         self.guardar()
         return r
 
     def cancelar(self, cliente, reserva_id):
-        """[Obligatoria] Cancela antes del inicio. Devuelve el cargo cobrado:
-        gratis con 2 h o más de anticipación (o si la reserva estaba AFECTADA);
-        si no, 50 % del monto."""
+        """[Obligatoria] Cancela antes del inicio. Como la reserva ya está pagada:
+        - con 2 h o más de anticipación (o si estaba AFECTADA) se devuelve todo;
+        - con menos de 2 h se retiene el 50 % y se devuelve el resto.
+        Devuelve (monto retenido, monto devuelto)."""
         r = self.buscar_reserva(reserva_id, cliente)
         if not r.esta_vigente():
             raise ValueError(f"La reserva está {r.estado}; no se puede cancelar.")
         if self.ahora() >= r.inicio:
-            raise ValueError("La reserva ya comenzó: use 'liberar anticipadamente'.")
+            raise ValueError("La reserva ya comenzó: use 'liberar' (no hay devolución).")
         horas_antes = (r.inicio - self.ahora()).total_seconds() / 3600
         if r.estado == AFECTADA or horas_antes >= HORAS_CANCELACION_GRATIS:
-            cargo = 0
+            retenido = 0
         else:
-            cargo = round(r.monto * RECARGO_CANCELACION)
-        self.cobrar(r, cargo, CANCELADA)
-        self.registrar("CANCELACION", cliente, r, monto=cargo, detalle=f"{horas_antes:.1f} h de anticipación")
+            retenido = round(r.monto * RETENCION_CANCELACION)
+        devuelto = r.monto_cobrado - retenido
+        self.devolver(r, devuelto)
+        r.estado = CANCELADA
+        self.registrar("CANCELACION", cliente, r, monto=retenido,
+                       detalle=f"{horas_antes:.1f} h de anticipación; se devuelven ${devuelto}")
         self.guardar()
-        return cargo
+        return retenido, devuelto
 
     def liberar_reserva(self, cliente, reserva_id):
-        """[Obligatoria] El cliente se va antes. Se cobran los bloques de 30 min
-        usados (mínimo 1) y el resto del período queda libre para otros."""
+        """[Obligatoria] El cliente se va antes. NO hay devolución (la reserva se
+        pagó completa al reservar), pero el resto del período vuelve a quedar
+        disponible para otros clientes."""
         r = self.buscar_reserva(reserva_id, cliente)
         ahora = self.ahora()
         if not r.ocupa_estacionamiento():
@@ -352,13 +378,12 @@ class Sistema:
         if ahora >= r.fin:
             raise ValueError("La reserva ya terminó.")
         usados = max(1, len(bloques(r.inicio, ahora)))
-        cargo = round(usados * TARIFA_BLOQUE * (1 - r.descuento))
         r.fin_real = ahora
-        self.cobrar(r, cargo, LIBERADA)
-        self.registrar("LIBERACION_ANTICIPADA", cliente, r, monto=cargo,
-                       detalle=f"usó {usados} de {len(bloques(r.inicio, r.fin))} bloques")
+        r.estado = LIBERADA
+        self.registrar("LIBERACION_ANTICIPADA", cliente, r, monto=r.monto_cobrado,
+                       detalle=f"usó {usados} de {len(bloques(r.inicio, r.fin))} bloques; sin devolución")
         self.guardar()
-        return cargo
+        return len(bloques(r.inicio, r.fin)) - usados        # bloques que vuelven a ofrecerse
 
     def reserva_recurrente(self, cliente, dias, hora_inicio, hora_fin, desde, hasta, patente=""):
         """[PROPIA] Reserva la misma franja en varios días.
@@ -403,8 +428,10 @@ class Sistema:
             r = Reserva(self.nuevo_id_reserva(), cliente, patente, est_id, inicio, fin,
                         self.precio(inicio, fin, descuento), PENDIENTE, "RECURRENTE", serie, descuento)
             r.creada = self.ahora()
+            r.origen = self.origen
             self.reservas.append(r)
             self.registrar("CREACION", cliente, r, detalle=f"serie {serie}")
+            self.pagar(r)
             creadas.append(r)
         self.guardar()
         return creadas
@@ -414,7 +441,12 @@ class Sistema:
                    and r.esta_vigente() and r.inicio > self.ahora()]
         if not futuras:
             raise ValueError("La serie no tiene reservas futuras.")
-        return sum(self.cancelar(cliente, r.id) for r in futuras)
+        retenido = devuelto = 0
+        for r in futuras:
+            ret, dev = self.cancelar(cliente, r.id)
+            retenido += ret
+            devuelto += dev
+        return retenido, devuelto
 
     # =======================================================================
     # ADMINISTRADOR
@@ -465,15 +497,22 @@ class Sistema:
 
         anterior = r.estacionamiento
         if r.inicio < corte:
-            # Reserva en curso: se cobra el tramo usado y se crea la continuación
+            # Reserva en curso: el tramo usado queda como ingreso del estacionamiento
+            # original y lo ya pagado por el resto pasa a la continuación (sin nuevo cobro).
             usado = round(len(bloques(r.inicio, corte)) * TARIFA_BLOQUE * (1 - r.descuento))
+            resto = r.monto_cobrado - usado
             r.fin_real = corte
-            self.cobrar(r, usado, FINALIZADA)
+            r.monto_cobrado = usado
+            self.repartir(r)
+            r.estado = FINALIZADA
             self.registrar("FINALIZACION", actor, r, monto=usado, detalle="tramo cerrado por reasignación")
             nueva = Reserva(self.nuevo_id_reserva(), r.cliente, r.patente, nuevo_est, corte, r.fin,
-                            self.precio(corte, r.fin, r.descuento), ASIGNADA, r.tipo, r.serie, r.descuento)
+                            resto, ASIGNADA, r.tipo, r.serie, r.descuento)
+            nueva.monto_cobrado = resto                     # ya pagado en la reserva original
+            self.repartir(nueva)
             nueva.reserva_origen = r.id
             nueva.creada = self.ahora()
+            nueva.origen = r.origen
             self.reservas.append(nueva)
             r = nueva
         else:
@@ -484,10 +523,10 @@ class Sistema:
         return r
 
     def compensar(self, reserva_id, actor="administrador"):
-        """[PROPIA] Anula una reserva AFECTADA y da un crédito al cliente.
+        """[PROPIA] Anula una reserva AFECTADA: se devuelve todo lo pagado y se
+        entrega un crédito del 50 % del monto para su próxima reserva.
         Regla: solo se puede compensar si NO hay alternativa; si la hay,
-        corresponde reasignar. El crédito (50 % del monto) se descuenta solo
-        en el próximo cobro del cliente."""
+        corresponde reasignar."""
         r = self.buscar_reserva(reserva_id)
         if r.estado != AFECTADA:
             raise ValueError("Solo se compensan reservas AFECTADAS por un bloqueo.")
@@ -495,11 +534,13 @@ class Sistema:
             alternativas = self.alternativas(r)
             if alternativas:
                 raise ValueError(f"Hay alternativa ({', '.join(alternativas[:3])}): corresponde reasignar.")
+        self.devolver(r, r.monto_cobrado)                 # se devuelve todo lo pagado
         credito = round(r.monto * PORCENTAJE_COMPENSACION)
-        self.clientes[r.cliente]["credito"] += credito
+        self.clientes[r.cliente]["credito"] += credito    # más un crédito de compensación
         r.compensacion = credito
         r.estado = COMPENSADA
-        self.registrar("COMPENSACION", actor, r, monto=credito)
+        self.registrar("COMPENSACION", actor, r, monto=credito,
+                       detalle=f"devolución ${r.reembolso} + crédito ${credito}")
         self.guardar()
         return credito
 
@@ -523,15 +564,16 @@ class Sistema:
     # =======================================================================
     def actualizar_estados(self):
         """Se ejecuta en cada vuelta del menú:
-        - reservas cuyo período terminó -> FINALIZADA (se cobra el total);
+        - reservas cuyo período terminó -> FINALIZADA (ya estaban pagadas; si el
+          cliente no llegó, tampoco se devuelve el dinero);
         - PENDIENTES que llegaron a su inicio -> el sistema las asigna;
         - AFECTADAS que llegaron a su inicio sin resolver -> se resuelven."""
         ahora = self.ahora()
         cambios = 0
         for r in list(self.reservas):
             if r.ocupa_estacionamiento() and r.fin <= ahora:
-                self.cobrar(r, r.monto, FINALIZADA)
-                self.registrar("FINALIZACION", "sistema", r, monto=r.monto)
+                r.estado = FINALIZADA
+                self.registrar("FINALIZACION", "sistema", r, monto=r.monto_cobrado)
                 cambios += 1
             elif r.estado == PENDIENTE and r.inicio <= ahora:
                 self.asignar(r.id, actor="sistema")
