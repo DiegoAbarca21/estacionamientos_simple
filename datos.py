@@ -19,7 +19,7 @@ CARPETA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos")
 
 COLUMNAS_HISTORIAL = ["fecha_hora", "tipo", "actor", "reserva", "estacionamiento",
                       "estacionamiento_anterior", "propietario", "cliente", "inicio", "fin",
-                      "estado", "monto", "detalle"]
+                      "estado", "monto", "detalle", "origen"]
 
 
 def ruta(nombre):
